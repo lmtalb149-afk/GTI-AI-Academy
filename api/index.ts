@@ -345,6 +345,128 @@ async function generateWithQuotaFallback(
   }
 }
 
+function trimToMaxWords(raw: string, maxWords = 150): string {
+  const cleaned = raw.trim();
+  if (!cleaned) return '';
+  const words = cleaned.split(/\s+/);
+  if (words.length <= maxWords) return cleaned;
+  const sliced = words.slice(0, maxWords).join(' ').replace(/[،,:;؛-]+$/, '').trim();
+  return `${sliced}...`;
+}
+
+/**
+ * Streams a concise text chat reply within a strict time budget (< 8s total)
+ * so Vercel never throws FUNCTION_INVOCATION_TIMEOUT.
+ * If the deadline hits mid-stream, immediately returns whatever text was already generated.
+ */
+async function streamChatWithDeadline(
+  model: 'gemini-3.1-flash-lite' | 'gemini-4-hydrogen',
+  promptText: string,
+  systemInstruction: string,
+  deadlineAt: number,
+  maxWords = 150
+): Promise<{ text: string; truncated: boolean }> {
+  const remainingStart = deadlineAt - Date.now();
+  if (remainingStart <= 250) {
+    return { text: '', truncated: true };
+  }
+
+  const streamPromise = ai.models.generateContentStream({
+    model,
+    contents: promptText,
+    config: {
+      systemInstruction,
+      ...(model === 'gemini-4-hydrogen'
+        ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+        : { thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL } }),
+    },
+  });
+
+  const openTimeout = new Promise<null>((resolve) =>
+    setTimeout(() => resolve(null), remainingStart)
+  );
+  const stream = await Promise.race([streamPromise, openTimeout]);
+  if (!stream) {
+    return { text: '', truncated: true };
+  }
+
+  let collected = '';
+  let truncated = false;
+  const iterator = stream[Symbol.asyncIterator]();
+
+  while (true) {
+    const remaining = deadlineAt - Date.now();
+    if (remaining <= 0) {
+      truncated = true;
+      break;
+    }
+
+    const chunkTimeout = new Promise<{ timedOut: true }>((resolve) =>
+      setTimeout(() => resolve({ timedOut: true }), remaining)
+    );
+
+    const result = await Promise.race([
+      iterator.next().then((r) => ({ timedOut: false as const, r })),
+      chunkTimeout,
+    ]);
+
+    if (result.timedOut) {
+      truncated = true;
+      void iterator.return?.(undefined).catch(() => {});
+      break;
+    }
+
+    if (result.r.done) break;
+    const chunkText = result.r.value?.text ?? '';
+    if (chunkText) {
+      collected += chunkText;
+      // Stop reading as soon as we comfortably have maxWords
+      if (collected.trim().split(/\s+/).length >= maxWords + 8) {
+        truncated = true;
+        void iterator.return?.(undefined).catch(() => {});
+        break;
+      }
+    }
+  }
+
+  const finalText = trimToMaxWords(collected, maxWords);
+  return { text: finalText, truncated };
+}
+
+async function generateFastChatReply(
+  promptText: string,
+  systemInstruction: string,
+  deadlineAt: number,
+  maxWords = 150
+): Promise<string> {
+  try {
+    const res = await streamChatWithDeadline(
+      'gemini-3.1-flash-lite',
+      promptText,
+      systemInstruction,
+      deadlineAt,
+      maxWords
+    );
+    if (res.text) return res.text;
+    if (res.truncated) {
+      return 'استغرق الرد وقتاً أطول من المعتاد. يرجى إعادة إرسال السؤال أو اختصاره للحصول على إجابة فورية.';
+    }
+    return 'عذراً، لم أتمكن من صياغة إجابة مناسبة حالياً.';
+  } catch (err) {
+    if (isQuotaError(err) && deadlineAt - Date.now() > 2200) {
+      const fallback = await streamChatWithDeadline(
+        'gemini-4-hydrogen',
+        promptText,
+        systemInstruction,
+        deadlineAt,
+        maxWords
+      );
+      if (fallback.text) return fallback.text;
+    }
+    throw err;
+  }
+}
+
 // Helper: upload multiple files to Supabase Storage bucket `lessons` and insert rows in `lesson_files`
 async function attachFilesToLesson(lessonId: string, files: Express.Multer.File[]) {
   const inserted: Array<Record<string, unknown>> = [];
@@ -1107,6 +1229,9 @@ export function createApiApp() {
   }
 
   app.post('/api/ai/chat', requireAuth, async (req: AuthedRequest, res) => {
+    const startedAt = Date.now();
+    // Hard 7.5s total budget so Vercel never times out (FUNCTION_INVOCATION_TIMEOUT)
+    const llmDeadline = startedAt + 6800;
     try {
       const lessonId = String(req.body?.lessonId ?? '').trim();
       const question = typeof req.body?.question === 'string' ? req.body.question.trim() : '';
@@ -1120,71 +1245,69 @@ export function createApiApp() {
         return;
       }
 
-      const ctx = await loadLessonContext(lessonId);
+      const [ctx, recentRes] = await Promise.all([
+        loadLessonContext(lessonId),
+        supabase
+          .from('chat_history')
+          .select('question, answer')
+          .eq('student_id', req.user!.id)
+          .eq('lesson_id', lessonId)
+          .order('created_at', { ascending: false })
+          .limit(3),
+      ]);
+
       if (!ctx) {
         res.status(404).json({ error: 'الدرس غير موجود' });
         return;
       }
 
-      // Recent conversation context for continuity
-      const { data: recent } = await supabase
-        .from('chat_history')
-        .select('question, answer')
-        .eq('student_id', req.user!.id)
-        .eq('lesson_id', lessonId)
-        .order('created_at', { ascending: false })
-        .limit(5);
-
-      const historyPrompt = (recent ?? [])
+      const historyPrompt = (recentRes.data ?? [])
         .reverse()
-        .map((m) => `الطالب: ${m.question}\nالمعلم: ${m.answer}`)
+        .map(
+          (m) =>
+            `الطالب: ${String(m.question || '').slice(0, 300)}\nالمعلم: ${String(m.answer || '').slice(0, 500)}`
+        )
         .join('\n\n');
 
       const prompt = historyPrompt
-        ? `سجل المحادثة السابقة:\n${historyPrompt}\n\nسؤال الطالب الحالي:\n${question}`
+        ? `المحادثة السابقة:\n${historyPrompt}\n\nسؤال الطالب:\n${question}`
         : `سؤال الطالب:\n${question}`;
 
-      const response = await generateWithQuotaFallback({
-        contents: prompt,
-        config: {
-          systemInstruction: `أنت المعلم الذكي الرسمي في منصة GTI-AI Academy. تشرح باللغة العربية الفصحى المبسطة والواضحة والراقية.
-مهمتك مساعدة الطالب في فهم الدرس الحالي بدقة، باستخدام أمثلة عملية وخطوات منظمة ونقاط واضحة بدون حشو أو علامات ماركداون معقدة.
-اجعل إجاباتك متوازنة الطول، واضحة للقراءة والاستماع الصوتي.
+      const systemInstruction = `أنت المعلم الذكي في منصة GTI-AI Academy. أجب باللغة العربية الواضحة والمبسطة وبسرعة.
+قاعدة صارمة: اجعل الرد مختصراً ومباشراً ومفيداً بحد أقصى 150 كلمة، بدون مقدمات طويلة أو رموز ماركداون معقدة، ومناسباً للقراءة والاستماع الصوتي.
 
 معلومات الدرس الحالي:
-${ctx.summaryText}`,
-        },
-      });
+${ctx.summaryText.slice(0, 1200)}`;
 
-      const answer = (response.text ?? '').trim() || 'عذراً، لم أتمكن من صياغة إجابة مناسبة حالياً.';
+      const answer = await generateFastChatReply(prompt, systemInstruction, llmDeadline, 150);
 
-      const { data: saved, error: saveErr } = await supabase
-        .from('chat_history')
-        .insert({
-          student_id: req.user!.id,
-          lesson_id: lessonId,
-          question,
-          answer,
-        })
-        .select('id, student_id, lesson_id, question, answer, created_at')
-        .single();
+      const fallbackRecord = {
+        id: crypto.randomUUID(),
+        student_id: req.user!.id,
+        lesson_id: lessonId,
+        question,
+        answer,
+        created_at: new Date().toISOString(),
+      };
 
-      if (saveErr || !saved) {
-        console.error('Chat save error:', saveErr);
-        res.json({
-          record: {
-            id: crypto.randomUUID(),
+      // Save to Supabase within remaining budget so saving never pushes past 8s
+      const saveBudget = Math.max(400, 7600 - (Date.now() - startedAt));
+      const saveResult = await Promise.race([
+        supabase
+          .from('chat_history')
+          .insert({
             student_id: req.user!.id,
             lesson_id: lessonId,
             question,
             answer,
-            created_at: new Date().toISOString(),
-          },
-        });
-        return;
-      }
+          })
+          .select('id, student_id, lesson_id, question, answer, created_at')
+          .single()
+          .then((r) => r.data ?? null),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), saveBudget)),
+      ]);
 
-      res.json({ record: saved });
+      res.json({ record: saveResult ?? fallbackRecord });
     } catch (err) {
       console.error('AI chat error:', err);
       const formatted = formatGeminiError(err);
@@ -1611,10 +1734,13 @@ ${ctx.summaryText}`,
   });
 
   app.post('/api/ai/file-chat', requireAuth, async (req: AuthedRequest, res) => {
+    const startedAt = Date.now();
+    // Hard 7.5s total budget so Vercel never times out (FUNCTION_INVOCATION_TIMEOUT)
+    const llmDeadline = startedAt + 6800;
     try {
       const fileId = String(req.body?.fileId ?? '').trim();
       const question = typeof req.body?.question === 'string' ? req.body.question.trim() : '';
-      const history = Array.isArray(req.body?.history) ? req.body.history.slice(-6) : [];
+      const history = Array.isArray(req.body?.history) ? req.body.history.slice(-4) : [];
 
       if (!fileId || !question) {
         res.status(400).json({ error: 'يرجى كتابة سؤالك أولاً' });
@@ -1631,53 +1757,85 @@ ${ctx.summaryText}`,
         return;
       }
 
-      const { data: lessonRow } = await supabase
-        .from('lessons')
-        .select('id, title, lesson_number, description')
-        .eq('id', loaded.file.lesson_id)
-        .maybeSingle();
+      // Fetch lesson metadata (+ cached file explanation only if client sent no history) in parallel.
+      // Never re-download large binary PDFs on every chat message (that caused FUNCTION_INVOCATION_TIMEOUT).
+      const explainKey = `شرح الملف: ${loaded.file.file_name}`;
+      const [lessonRes, cachedExplainRes] = await Promise.all([
+        supabase
+          .from('lessons')
+          .select('id, title, lesson_number, description')
+          .eq('id', loaded.file.lesson_id)
+          .maybeSingle(),
+        history.length === 0
+          ? supabase
+              .from('chat_history')
+              .select('answer')
+              .eq('lesson_id', loaded.file.lesson_id)
+              .eq('question', explainKey)
+              .order('created_at', { ascending: false })
+              .limit(1)
+              .maybeSingle()
+          : Promise.resolve({ data: null }),
+      ]);
 
-      const { parts: fileParts } = await buildGeminiFileParts(loaded.file);
+      const lessonRow = lessonRes.data;
+      const savedExplain = cachedExplainRes.data?.answer
+        ? String(cachedExplainRes.data.answer).slice(0, 1200)
+        : '';
+
       const historyText = history
         .map(
           (m: { question?: string; answer?: string }) =>
-            `الطالب: ${String(m.question || '')}\nالمعلم: ${String(m.answer || '')}`
+            `الطالب: ${String(m.question || '').slice(0, 300)}\nالمعلم: ${String(m.answer || '').slice(0, 700)}`
         )
         .join('\n\n');
 
-      const promptText = historyText
-        ? `المحادثة السابقة حول الملف "${loaded.file.file_name}":\n${historyText}\n\nسؤال الطالب الحالي حول نفس الملف:\n${question}`
-        : `سؤال الطالب حول الملف "${loaded.file.file_name}":\n${question}`;
+      const contextBlocks: string[] = [];
+      if (savedExplain) contextBlocks.push(`ملخص الملف السابق:\n${savedExplain}`);
+      if (historyText) contextBlocks.push(`المحادثة السابقة:\n${historyText}`);
+      if (lessonRow?.description) {
+        contextBlocks.push(`وصف الدرس: ${String(lessonRow.description).slice(0, 400)}`);
+      }
 
-      const response = await generateWithQuotaFallback({
-        contents: { parts: [...fileParts, { text: promptText }] },
-        config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-          systemInstruction: `أنت المعلم الذكي في منصة GTI-AI Academy. أجب باللغة العربية الواضحة والمبسطة مع التركيز على الملف "${loaded.file.file_name}" (ضمن الدرس #${lessonRow?.lesson_number ?? ''}: ${lessonRow?.title ?? ''}). اجعل الإجابة مركزة ومناسبة للقراءة والاستماع الصوتي بدون رموز ماركداون معقدة.`,
-        },
-      });
+      const promptText =
+        contextBlocks.length > 0
+          ? `${contextBlocks.join('\n\n')}\n\nسؤال الطالب حول الملف "${loaded.file.file_name}":\n${question}`
+          : `سؤال الطالب حول الملف "${loaded.file.file_name}":\n${question}`;
 
-      const answer = (response.text ?? '').trim() || 'عذراً، لم أتمكن من صياغة إجابة حالياً.';
+      const systemInstruction = `أنت المعلم الذكي في منصة GTI-AI Academy. أجب باللغة العربية الواضحة والمبسطة مع التركيز على الملف "${loaded.file.file_name}" (الدرس #${lessonRow?.lesson_number ?? ''}: ${lessonRow?.title ?? ''}).
+قاعدة صارمة: اجعل الرد مختصراً ومباشراً بحد أقصى 150 كلمة، بدون مقدمات طويلة أو رموز ماركداون معقدة، ومناسباً للقراءة والاستماع الصوتي.`;
 
-      const { data: saved } = await supabase
-        .from('chat_history')
-        .insert({
-          student_id: req.user!.id,
-          lesson_id: loaded.file.lesson_id,
-          question: `[${loaded.file.file_name}] ${question}`,
-          answer,
-        })
-        .select('id, student_id, lesson_id, question, answer, created_at')
-        .single();
+      const answer = await generateFastChatReply(promptText, systemInstruction, llmDeadline, 150);
+
+      const fallbackRecord = {
+        id: crypto.randomUUID(),
+        student_id: req.user!.id,
+        lesson_id: loaded.file.lesson_id,
+        question,
+        answer,
+        created_at: new Date().toISOString(),
+      };
+
+      // Save to Supabase within remaining budget so saving never pushes past 8s
+      const saveBudget = Math.max(400, 7600 - (Date.now() - startedAt));
+      const saved = await Promise.race([
+        supabase
+          .from('chat_history')
+          .insert({
+            student_id: req.user!.id,
+            lesson_id: loaded.file.lesson_id,
+            question: `[${loaded.file.file_name}] ${question}`,
+            answer,
+          })
+          .select('id, student_id, lesson_id, question, answer, created_at')
+          .single()
+          .then((r) => r.data ?? null),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), saveBudget)),
+      ]);
 
       res.json({
         record: {
-          ...(saved ?? {
-            id: crypto.randomUUID(),
-            student_id: req.user!.id,
-            lesson_id: loaded.file.lesson_id,
-            created_at: new Date().toISOString(),
-          }),
+          ...(saved ?? fallbackRecord),
           question,
           answer,
         },
