@@ -1,0 +1,6 @@
+{
+  "name": "GTI-AI Academy",
+  "description": "منصة تعليمية عربية فاخرة لتعلم الذكاء الاصطناعي من الصفر للاحتراف مع مساعد ذكي صوتي وخرائط ذهنية تفاعلية.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
