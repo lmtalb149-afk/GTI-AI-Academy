@@ -13,6 +13,8 @@ const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT || 3000);
 const IS_PROD = process.env.NODE_ENV === 'production';
+const IS_VERCEL = Boolean(process.env.VERCEL);
+const PRIMARY_SITE_URL = 'https://gti-ai-academy.vercel.app';
 
 // Supabase connection (anon public key only)
 const SUPABASE_URL =
@@ -56,11 +58,17 @@ const ttsAi = new GoogleGenAI({
   },
 });
 
-// Session token signing secret (env override or ephemeral random 32 bytes)
-const SESSION_SECRET =
-  process.env.SESSION_SECRET && process.env.SESSION_SECRET.length >= 16
-    ? process.env.SESSION_SECRET
-    : crypto.randomBytes(32).toString('hex');
+// Session token signing secret (set SESSION_SECRET in Vercel/server env vars for production)
+const SESSION_SECRET = (() => {
+  if (process.env.SESSION_SECRET && process.env.SESSION_SECRET.length >= 16) {
+    return process.env.SESSION_SECRET;
+  }
+  if (IS_VERCEL) {
+    const seed = `${process.env.GEMINI_API_KEY || ''}:${process.env.VERCEL_PROJECT_ID || ''}:${SUPABASE_URL}:${SUPABASE_ANON_KEY}`;
+    return crypto.createHash('sha256').update(seed, 'utf8').digest('hex');
+  }
+  return crypto.randomBytes(32).toString('hex');
+})();
 
 const TOKEN_TTL_MS = 1000 * 60 * 60 * 24 * 7; // 7 days
 
@@ -401,12 +409,37 @@ async function attachFilesToLesson(lessonId: string, files: Express.Multer.File[
   return { inserted, warnings };
 }
 
-async function createApp() {
+function isAllowedOrigin(origin: string | undefined): boolean {
+  if (!origin) return false;
+  const normalized = origin.replace(/\/+$/, '').toLowerCase();
+  if (normalized === PRIMARY_SITE_URL) return true;
+  if (process.env.APP_URL && normalized === process.env.APP_URL.replace(/\/+$/, '').toLowerCase()) {
+    return true;
+  }
+  if (/^https:\/\/gti-ai-academy[a-z0-9-]*\.vercel\.app$/.test(normalized)) return true;
+  if (/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(normalized)) return true;
+  return false;
+}
+
+export function createApiApp() {
   const app = express();
+  app.set('trust proxy', 1);
   app.use(express.json({ limit: '2mb' }));
 
-  // Never cache dynamic Supabase API responses in browser/proxies
-  app.use('/api', (_req, res, next) => {
+  // CORS (allows https://gti-ai-academy.vercel.app & Vercel previews) + never cache dynamic Supabase responses
+  app.use('/api', (req, res, next) => {
+    const origin = req.headers.origin;
+    if (origin && isAllowedOrigin(origin)) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+      res.setHeader('Access-Control-Max-Age', '86400');
+    }
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
     res.setHeader('Pragma', 'no-cache');
     res.setHeader('Expires', '0');
@@ -2191,6 +2224,13 @@ ${ctx.summaryText}`,
     next(err);
   });
 
+  return app;
+}
+
+export const app = createApiApp();
+export default app;
+
+async function startStandaloneServer() {
   // --- Vite / Static Serving ---
   if (!IS_PROD) {
     const { createServer: createViteServer } = await import('vite');
@@ -2217,4 +2257,6 @@ ${ctx.summaryText}`,
   });
 }
 
-createApp();
+if (!IS_VERCEL) {
+  void startStandaloneServer();
+}
